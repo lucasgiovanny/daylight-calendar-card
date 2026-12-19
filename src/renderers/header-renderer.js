@@ -1,11 +1,14 @@
 export function renderStandardHeader({
   canAddEvents,
+  shouldShowCalendars,
   shouldShowControls,
   helpers
 }) {
   const dashboardButton = helpers.renderDashboardNavButton();
   const headerTitle = helpers.renderHeaderTitle();
-  const leftContent = `${dashboardButton}${headerTitle}`;
+  const importPending = shouldShowControls ? (helpers.renderImportPending?.() || '') : '';
+  const calendarBadges = '';
+  const leftContent = `${dashboardButton}${headerTitle}${calendarBadges}`;
 
   if (!leftContent.trim() && !shouldShowControls) return '';
 
@@ -14,9 +17,11 @@ export function renderStandardHeader({
         ${leftContent.trim() ? `<div class="header-left">
           ${dashboardButton}
           ${headerTitle}
+          ${calendarBadges}
         </div>` : ''}
         ${shouldShowControls ? `
           <div class="header-controls${leftContent.trim() ? '' : ' header-controls-only'}">
+            ${importPending}
             ${canAddEvents ? `<button class="add-event-button" id="add-event-btn"><span class="icon">+</span>${helpers.t('addEvent')}</button>` : ''}
             ${helpers.renderThemeToggle()}
             <div class="period-controls">
@@ -41,6 +46,7 @@ export function renderCompactHeader({
   const dashboardButton = helpers.renderDashboardNavButton();
   const headerTitle = helpers.renderHeaderTitle();
   const calendarBadges = shouldShowCalendars ? helpers.renderCalendarBadgesInline() : '';
+  const importPending = helpers.renderImportPending?.() || '';
   const leftContent = `${dashboardButton}${headerTitle}${calendarBadges}`;
 
   if (!leftContent.trim() && !shouldShowControls) return '';
@@ -60,6 +66,7 @@ export function renderCompactHeader({
               ${helpers.renderPeriodNavigationButtons('next')}
               ${helpers.renderPeriodNavigationButtons('today')}
             </div>
+            ${shouldShowControls ? importPending : ''}
             ${canAddEvents ? `<button class="compact-add-event-button" id="add-event-btn" aria-label="${helpers.t('addEvent')}" title="${helpers.t('addEvent')}">+</button>` : ''}
             ${helpers.renderThemeToggle()}
             ${helpers.renderViewModeButtons()}
@@ -84,7 +91,7 @@ export function renderHeaderTitle({
       <div class="header-title-wrap">
         ${hasTitle ? `<h2 class="header-title">${helpers.escapeHtml(title)}</h2>` : ''}
         ${headerTime ? `<span class="header-time">${helpers.escapeHtml(headerTime)}</span>` : ''}
-        ${headerWeather ? `<span class="header-weather"><ha-icon icon="${helpers.escapeHtml(headerWeather.conditionIcon)}"></ha-icon>${helpers.escapeHtml(headerWeather.temperature)}</span>` : ''}
+        ${headerWeather ? `<span class="header-weather">${headerWeather.iconHtml || `<ha-icon icon="${helpers.escapeHtml(headerWeather.conditionIcon)}"></ha-icon>`}${helpers.escapeHtml(headerWeather.temperature)}</span>` : ''}
         ${weekNumberLabel ? `<span class="header-item header-week-number"><span class="header-item-value">${helpers.escapeHtml(weekNumberLabel)}</span></span>` : ''}
         ${headerItems.map((item) => `<span class="header-item">${item.icon ? `<ha-icon icon="${helpers.escapeHtmlAttribute(item.icon)}"></ha-icon>` : ''}<span class="header-item-value">${helpers.escapeHtml(item.value)}</span></span>`).join('')}
       </div>

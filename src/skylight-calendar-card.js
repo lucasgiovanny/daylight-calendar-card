@@ -1,3 +1,5 @@
+import { parseTimeValue } from './utils/date-utils.js';
+import {pendingCount, cardPath, createReturnSession, takeReturnSession} from './integration/daylight-import.js';
 import { COMMON_NAMED_COLORS } from './constants.js';
 import { registerDaylightCalendarCardEditor } from './editor/daylight-calendar-card-editor.js';
 import './components/daylight-color-picker.js';
@@ -15,6 +17,7 @@ import {
   DEFAULT_VIEW
 } from './defaults.js';
 import { TRANSLATIONS } from './translations.js';
+import { renderColoredWeatherSvg } from './weather/weather-svg-icons.js';
 import { createConfigNormalizationSchema } from './editor/editor-schema.js';
 import {
   renderDayBadges as renderDayBadgesHtml,
@@ -131,7 +134,9 @@ import {
   buildEventServiceData,
   buildUpdateEventServiceData,
   buildUpdateEventWebSocketPayload,
-  getRecurringUpdateControls
+  getRecurringUpdateControls,
+  isCompatibleUpdateEventService,
+  isDefinitiveUpdateRejection
 } from './events/event-service.js';
 import {
   getDisplayLocation as getDisplayLocationHelper,
@@ -397,8 +402,15 @@ class SkylightCalendarCard extends HTMLElement {
     this._lastEventRefreshFailed = false;
     this._calendarEventMetadata = {};
     this._currentDate = new Date();
+    this._daylightImportCapabilities = null;
+    this._daylightImportRequest = false;
+    this._daylightImportRetryTimer = null;
+    this._daylightImportScrollTop = null;
+    this._daylightImportScrollLeft = 0;
+    this._daylightImportScrollView = null;
     this._viewMode = DEFAULT_VIEW; // 'month', 'week-compact', 'week-standard', or 'agenda'
     this._weekStart = new Date();
+    this._calendarFollowsToday = true;
     this._fetching = false;
     this._activeEventFetchRange = null;
     this._lastFetch = null;
@@ -438,7 +450,13 @@ class SkylightCalendarCard extends HTMLElement {
     this._agendaVisibleStartDate = null;
     this._agendaVisibleEndDate = null;
     this._agendaFollowsToday = true;
-    this._agendaDayRolloverTimer = null;
+    this._calendarDayRolloverTimer = null;
+    this._pendingCalendarDayRolloverRefresh = false;
+    this._handleCalendarVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') return;
+      this.handleCalendarDayRollover();
+      this.scheduleCalendarDayRollover();
+    };
     this._agendaDaysPerScrollLoad = 7;
     this._agendaScrollLoadLock = false;
     this._agendaSuppressScrollHandling = false;
@@ -1065,10 +1083,12 @@ class SkylightCalendarCard extends HTMLElement {
       : null;
     this._weatherForecastController.handleConfigChanged(previousForecastWeatherSensor, nextForecastWeatherSensor);
     this.ensureWeatherForecastSubscription();
-    this.setWeekStart();
     this.resetAgendaWindowToToday();
+    this.setWeekStart();
+    this._calendarFollowsToday = true;
     if (this.isConnected) {
-      this.scheduleAgendaDayRollover();
+      this.scheduleCalendarDayRollover();
+      this.restoreDaylightImportReturn();
     }
     this.render();
     this._activeLanguage = language;
@@ -1078,11 +1098,23 @@ class SkylightCalendarCard extends HTMLElement {
 
   set hass(hass) {
     const oldHass = this._hass;
+    const previouslyAvailable = this.daylightImportAvailable();
     this._hass = hass;
     let shouldRender = false;
+    const previousImportCount = pendingCount(oldHass, this._daylightImportCapabilities, this._config?.daylight_import_pending_sensor);
+    const nextImportCount = pendingCount(hass, this._daylightImportCapabilities, this._config?.daylight_import_pending_sensor);
+    if (previousImportCount !== nextImportCount) shouldRender = true;
+    this.refreshDaylightImportCapabilities();
+    const importHeaderChanged = previousImportCount !== nextImportCount || previouslyAvailable !== this.daylightImportAvailable();
+    if (importHeaderChanged) shouldRender = true;
 
-    if (this.advanceAgendaWindowToCurrentDay()) {
+    if (this.advanceCalendarWindowToCurrentDay()) {
       shouldRender = true;
+      // The ordinary stale-range check returns early while the event dialog
+      // is open. Keep the rollover's fetch pending until it closes.
+      if (this.isEventManagementDialogOpen()) {
+        this._pendingCalendarDayRolloverRefresh = true;
+      }
     }
 
     // Check calendar capabilities when hass is set
@@ -1128,8 +1160,12 @@ class SkylightCalendarCard extends HTMLElement {
       previousHeaderItemsState !== nextHeaderItemsState;
     const badgePersonStateChanged = this.getCalendarBadgePersonRenderSignature(oldHass) !==
       this.getCalendarBadgePersonRenderSignature(hass);
+    // Colored weather icons pick the day/night artwork from sun.sun.
+    const headerWeatherSunChanged = !!configuredHeaderWeatherSensor &&
+      this._config?.weather_icon_style === 'colored' &&
+      oldHass?.states?.['sun.sun']?.state !== hass?.states?.['sun.sun']?.state;
 
-    if (headerSensorChanged || badgePersonStateChanged) {
+    if (headerSensorChanged || badgePersonStateChanged || headerWeatherSunChanged) {
       if (this.isEventManagementDialogOpen()) {
         this._pendingHeaderSensorRender = true;
       } else {
@@ -1146,7 +1182,8 @@ class SkylightCalendarCard extends HTMLElement {
         this._pendingHeaderSensorRender = true;
       } else {
         this._pendingHeaderSensorRender = false;
-        this.renderPreservingAgendaScroll();
+        if (importHeaderChanged) this.renderPreservingImportScroll();
+        else this.renderPreservingAgendaScroll();
       }
     }
 
@@ -1897,6 +1934,146 @@ class SkylightCalendarCard extends HTMLElement {
     return getWritableCalendarsHelper(this._config.entities, this._calendarCapabilities);
   }
 
+  refreshDaylightImportCapabilities() {
+    const hass = this._hass;
+    if (!hass?.services?.daylight_calendar_import || typeof hass.callWS !== 'function') {
+      this._daylightImportCapabilities = null;
+      this._daylightImportCheckedConnection = null;
+      this._daylightImportChecked = false;
+      if (this._daylightImportRetryTimer) clearTimeout(this._daylightImportRetryTimer);
+      this._daylightImportRetryTimer = null;
+      return;
+    }
+    if (this._daylightImportRequest || this._daylightImportRetryTimer ||
+        (this._daylightImportChecked && this._daylightImportCheckedConnection === hass.connection)) return;
+    this._daylightImportRequest = true;
+    this._daylightImportChecked = true;
+    this._daylightImportCheckedConnection = hass.connection;
+    Promise.resolve().then(() => hass.callWS({type: 'daylight_calendar_import/capabilities'})).then(result => {
+      if (this._hass?.connection !== hass.connection || !this._hass?.services?.daylight_calendar_import) return;
+      this._daylightImportCapabilities = result;
+      if (this.isConnected) {
+        if (this.isEventManagementDialogOpen()) this._pendingHeaderSensorRender = true;
+        else this.renderPreservingImportScroll();
+      }
+    }).catch(error => {
+      this._daylightImportCapabilities = null;
+      if (!['unknown_command', 'not_found'].includes(error?.code)) {
+        this._daylightImportChecked = false;
+        this._daylightImportRetryTimer = setTimeout(() => {
+          this._daylightImportRetryTimer = null;
+          if (this.isConnected) this.refreshDaylightImportCapabilities();
+        }, 30000);
+      }
+    }).finally(() => { this._daylightImportRequest = false; });
+  }
+
+  daylightImportAvailable() {
+    const info = this._daylightImportCapabilities;
+    return !!this._config.enable_event_management && !this._config.disable_event_creation &&
+      info?.entry_ids?.length === 1 && info.capabilities?.direct_routes === 1 &&
+      info.capabilities?.return_sessions === 1;
+  }
+
+  renderImportPending() {
+    if (!this.daylightImportAvailable() || this._config.daylight_import_show_pending === false) return '';
+    const count = pendingCount(this._hass, this._daylightImportCapabilities, this._config.daylight_import_pending_sensor);
+    if (!count) return '';
+    const style = ['count', 'accent', 'pulse'].includes(this._config.daylight_import_pending_style)
+      ? this._config.daylight_import_pending_style : 'accent';
+    const label = `${count} ${count === 1 ? 'event' : 'events'} awaiting review`;
+    return `<button id="daylight-import-pending" class="daylight-import-pending ${style}" aria-label="${label}" title="${label}">+${count}</button>`;
+  }
+
+  getDaylightImportScrollContainer() {
+    return this._root.querySelector('.agenda-container, .week-standard-container, .week-compact-container, .calendar-grid.compact-month');
+  }
+
+  renderPreservingImportScroll() {
+    const view = this._viewMode;
+    const current = this.getDaylightImportScrollContainer();
+    const top = current?.scrollTop;
+    const left = current?.scrollLeft;
+    this.renderPreservingAgendaScroll();
+    if (!Number.isFinite(top) && !Number.isFinite(left)) return;
+    window.requestAnimationFrame(() => {
+      if (this._viewMode !== view) return;
+      const container = this.getDaylightImportScrollContainer();
+      if (!container) return;
+      if (view !== 'agenda' && Number.isFinite(top)) container.scrollTop = top;
+      if (Number.isFinite(left)) container.scrollLeft = left;
+    });
+  }
+
+  navigateToDaylightImport(path) {
+    if (!this.daylightImportAvailable()) return;
+    try {
+      const current = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+      const scroll = this.getDaylightImportScrollContainer();
+      const state = {view: this._viewMode, date: this._currentDate.toISOString(),
+        agendaStart: this._agendaStartDate?.toISOString(), agendaEnd: this._agendaEndDate?.toISOString(),
+        calendarFollowsToday: this._calendarFollowsToday, agendaFollowsToday: this._agendaFollowsToday,
+        scrollTop: scroll?.scrollTop || 0, scrollLeft: scroll?.scrollLeft || 0,
+        windowScrollX: window.scrollX || 0, windowScrollY: window.scrollY || 0};
+      const id = createReturnSession(window.sessionStorage, window.crypto, current,
+        this._config.daylight_import_card_id || cardPath(this), state);
+      const destination = `/daylight-calendar-import/${path}?dl_return=${encodeURIComponent(id)}`;
+      window.history.pushState({from: current}, '', destination);
+      window.dispatchEvent(new Event('location-changed'));
+    } catch {
+      this.showError('Could not open Daylight Import. Check that browser storage is available.');
+    }
+  }
+
+  restoreDaylightImportReturn() {
+    if (!Array.isArray(this._config?.entities) || !this.isConnected) return;
+    try {
+      const current = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+      const state = takeReturnSession(window.sessionStorage, current, this._config.daylight_import_card_id || cardPath(this));
+      if (!state || !['month', 'week-compact', 'week-standard', 'agenda'].includes(state.view)) return;
+      const date = new Date(state.date);
+      if (Number.isNaN(date.getTime())) return;
+      this._viewMode = state.view;
+      this._currentDate = date;
+      this._calendarFollowsToday = state.calendarFollowsToday === true;
+      if (state.view === 'agenda') {
+        const start = new Date(state.agendaStart);
+        const end = new Date(state.agendaEnd);
+        if (!Number.isNaN(start.getTime()) && !Number.isNaN(end.getTime())) {
+          this._agendaStartDate = start;
+          this._agendaEndDate = end;
+          this._agendaFollowsToday = state.agendaFollowsToday === true;
+        }
+      }
+      this.setWeekStart();
+      this._daylightImportScrollTop = Math.max(0, Number(state.scrollTop) || 0);
+      this._daylightImportScrollLeft = Number.isFinite(state.scrollLeft) ? state.scrollLeft : 0;
+      this._daylightImportScrollView = state.view;
+      this.render();
+      this.restoreDaylightImportScroll();
+      window.requestAnimationFrame(() => window.scrollTo(state.windowScrollX || 0, state.windowScrollY || 0));
+      if (this._hass) this.ensureEventsForCurrentRange({force: true});
+    } catch { /* A stale or unavailable browser session does not block the card. */ }
+  }
+
+  restoreDaylightImportScroll() {
+    if (this._daylightImportScrollTop === null ||
+        (this._daylightImportScrollView && this._daylightImportScrollView !== this._viewMode)) return;
+    const scrollTop = this._daylightImportScrollTop;
+    const scrollLeft = this._daylightImportScrollLeft;
+    const view = this._viewMode;
+    window.requestAnimationFrame(() => {
+      if (this._viewMode !== view) return;
+      const scroll = this.getDaylightImportScrollContainer();
+      if (scroll && this._viewMode === 'agenda') {
+        this.setAgendaScrollTopWithoutTriggeringLoad(scroll, scrollTop);
+        this.updateAgendaVisibleDateRangeFromDom();
+      }
+      else if (scroll) scroll.scrollTop = scrollTop;
+      if (scroll) scroll.scrollLeft = scrollLeft;
+    });
+  }
+
   canCreateEvents() {
     return !!this._config.enable_event_management &&
       !this._config.disable_event_creation &&
@@ -2474,6 +2651,10 @@ class SkylightCalendarCard extends HTMLElement {
       } else if (shouldRenderAfterFetch) {
         this.renderAfterEventDataChange();
       }
+      if (!this._fetching && !this._pendingEventRefreshAfterCurrentFetch && this._daylightImportScrollTop !== null) {
+        this.restoreDaylightImportScroll();
+        this._daylightImportScrollTop = null;
+      }
     }
   }
 
@@ -2837,13 +3018,16 @@ class SkylightCalendarCard extends HTMLElement {
 
   connectedCallback() {
     checkAndShowStaleResourceWarning();
+    this.refreshDaylightImportCapabilities();
     window.addEventListener('resize', this._handleViewportResize);
     window.addEventListener('daylight-calendar-card-flush-event-cache', this._handleEventCacheFlush);
     window.visualViewport?.addEventListener('resize', this._handleViewportResize);
     this.attachSystemThemeListener();
     this.observeHostAndParentResize();
-    const agendaWindowAdvanced = this.advanceAgendaWindowToCurrentDay();
-    this.scheduleAgendaDayRollover();
+    document.addEventListener?.('visibilitychange', this._handleCalendarVisibilityChange);
+    const dateWindowAdvanced = this.advanceCalendarWindowToCurrentDay();
+    this.restoreDaylightImportReturn();
+    this.scheduleCalendarDayRollover();
     this.render();
     if (this._eventLoadingInvalidatedWhileDisconnected) {
       this._eventLoadingInvalidatedWhileDisconnected = false;
@@ -2852,15 +3036,18 @@ class SkylightCalendarCard extends HTMLElement {
         this.loadEventCacheForCurrentConfig();
       }
       if (this._hass) this.ensureEventsForCurrentRange({ force: true });
-    } else if (agendaWindowAdvanced && this._hass) {
+    } else if (dateWindowAdvanced && this._hass) {
       this.ensureEventsForCurrentRange();
     }
   }
 
   disconnectedCallback() {
+    if (this._daylightImportRetryTimer) clearTimeout(this._daylightImportRetryTimer);
+    this._daylightImportRetryTimer = null;
     window.removeEventListener('resize', this._handleViewportResize);
     window.removeEventListener('daylight-calendar-card-flush-event-cache', this._handleEventCacheFlush);
     window.visualViewport?.removeEventListener('resize', this._handleViewportResize);
+    document.removeEventListener?.('visibilitychange', this._handleCalendarVisibilityChange);
     this._eventCacheLoadingInvalidatedWhileDisconnected = this._eventCacheLoadingInvalidatedWhileDisconnected
       || this._eventCacheLoadInFlight
       || !this._loadedEventRange;
@@ -2869,7 +3056,7 @@ class SkylightCalendarCard extends HTMLElement {
     this._eventFetchGeneration += 1;
     this._eventLoadingInvalidatedWhileDisconnected = true;
     this.clearEventRefreshWarningTimer();
-    this.clearAgendaDayRolloverTimer();
+    this.clearCalendarDayRolloverTimer();
     this.cancelMonthCompactMeasurement();
     if (this._monthGridResizeObserver) {
       this._monthGridResizeObserver.disconnect();
@@ -3410,73 +3597,75 @@ class SkylightCalendarCard extends HTMLElement {
     this._agendaEndDate = agendaWindow.endDate;
     this._agendaVisibleStartDate = agendaWindow.visibleStartDate;
     this._agendaVisibleEndDate = agendaWindow.visibleEndDate;
+    // This is the day the follow window was last anchored to, independent of
+    // an expanded non-rolling Agenda's mutable _agendaStartDate.
+    this._agendaFollowDay = new Date(today);
     this._agendaFollowsToday = true;
   }
 
-  getNextAgendaLocalMidnight(now = new Date()) {
+  getNextCalendarLocalMidnight(now = new Date()) {
     const nextMidnight = new Date(now);
     nextMidnight.setDate(nextMidnight.getDate() + 1);
     nextMidnight.setHours(0, 0, 0, 0);
     return nextMidnight;
   }
 
-  clearAgendaDayRolloverTimer() {
-    if (this._agendaDayRolloverTimer) {
-      clearTimeout(this._agendaDayRolloverTimer);
+  clearCalendarDayRolloverTimer() {
+    if (this._calendarDayRolloverTimer) {
+      clearTimeout(this._calendarDayRolloverTimer);
     }
-    this._agendaDayRolloverTimer = null;
+    this._calendarDayRolloverTimer = null;
   }
 
-  scheduleAgendaDayRollover(now = new Date()) {
-    this.clearAgendaDayRolloverTimer();
-    if (!this._config || this.getAgendaRollingDays() === null) return;
-
+  scheduleCalendarDayRollover(now = new Date()) {
+    this.clearCalendarDayRolloverTimer();
+    if (!this._config?.entities) return;
     const currentTime = new Date(now);
-    const nextMidnight = this.getNextAgendaLocalMidnight(currentTime);
-    const delay = Math.max(1, nextMidnight.getTime() - currentTime.getTime());
-
-    this._agendaDayRolloverTimer = setTimeout(() => {
-      this._agendaDayRolloverTimer = null;
-      this.handleAgendaDayRollover();
-      this.scheduleAgendaDayRollover();
+    const nextMidnight = this.getNextCalendarLocalMidnight(currentTime);
+    const delay = Math.max(1, nextMidnight.getTime() - currentTime.getTime() + 10);
+    this._calendarDayRolloverTimer = setTimeout(() => {
+      this._calendarDayRolloverTimer = null;
+      this.handleCalendarDayRollover();
+      this.scheduleCalendarDayRollover();
     }, delay);
-    this._agendaDayRolloverTimer?.unref?.();
+    this._calendarDayRolloverTimer?.unref?.();
   }
 
   advanceAgendaWindowToCurrentDay(now = new Date()) {
-    if (
-      this._viewMode !== 'agenda' ||
-      this.getAgendaRollingDays() === null ||
-      !this._agendaFollowsToday
-    ) {
+    if (this._viewMode !== 'agenda' || !this._agendaFollowsToday) {
       return false;
     }
-
     const today = new Date(now);
     today.setHours(0, 0, 0, 0);
-    if (this._agendaStartDate?.getTime() === today.getTime()) {
-      return false;
-    }
-
+    if (this._agendaFollowDay?.getTime() === today.getTime()) return false;
     this.resetAgendaWindowToToday(today);
     return true;
   }
 
-  handleAgendaDayRollover(now = new Date()) {
-    if (!this.advanceAgendaWindowToCurrentDay(now)) {
-      return false;
-    }
+  advanceCalendarWindowToCurrentDay(now = new Date()) {
+    if (!this._config?.entities) return false;
+    if (this._viewMode === 'agenda') return this.advanceAgendaWindowToCurrentDay(now);
+    if (!this._calendarFollowsToday) return false;
+    const today = new Date(now);
+    today.setHours(0, 0, 0, 0);
+    const anchor = new Date(this._currentDate);
+    anchor.setHours(0, 0, 0, 0);
+    if (anchor.getTime() === today.getTime()) return false;
+    this._currentDate = today;
+    this.setWeekStart();
+    return true;
+  }
 
+  handleCalendarDayRollover(now = new Date()) {
+    if (!this.advanceCalendarWindowToCurrentDay(now)) return false;
     if (this.isEventManagementDialogOpen()) {
       this._pendingHeaderSensorRender = true;
+      this._pendingCalendarDayRolloverRefresh = true;
       return true;
     }
-
-    if (this._hass) {
-      this.ensureEventsForCurrentRange({ renderIfCovered: true });
-    } else {
-      this.render();
-    }
+    // Render the new grid immediately, independent of the calendar API.
+    this.renderPreservingAgendaScroll();
+    if (this._hass) this.ensureEventsForCurrentRange();
     return true;
   }
 
@@ -3783,6 +3972,8 @@ class SkylightCalendarCard extends HTMLElement {
       renderCalendarBadgesInline: () => this.renderCalendarBadgesInline(),
       renderDashboardNavButton: () => this.renderDashboardNavButton(),
       renderHeaderTitle: () => this.renderHeaderTitle(),
+      renderImportPending: () => this.renderImportPending(),
+      hasImportPendingControl: () => !this._config.hide_controls && !!this.renderImportPending(),
       renderPeriodNavigationButtons: (buttonType) => this.renderPeriodNavigationButtons(buttonType),
       renderThemeToggle: () => this.renderThemeToggle(),
       renderViewModeButtons: () => this.renderViewModeButtons(),
@@ -3792,10 +3983,12 @@ class SkylightCalendarCard extends HTMLElement {
 
   renderStandardHeader() {
     const canAddEvents = this.canCreateEvents() && !this._config.hide_add_event_button;
+    const shouldShowCalendars = !this._config.hide_calendars;
     const shouldShowControls = !this._config.hide_controls;
 
     return renderStandardHeaderMarkup({
       canAddEvents,
+      shouldShowCalendars,
       shouldShowControls,
       helpers: this.getHeaderRenderHelpers()
     });
@@ -3833,6 +4026,7 @@ class SkylightCalendarCard extends HTMLElement {
     return renderCalendarBadgesInlineMarkup({
       badgeItems: this.getVirtualBadgeItems(),
       hideCalendarNames: !!this._config.hide_calendar_names,
+      hidePersonState: !!this._config.hide_calendar_badge_person_state,
       helpers: this.getCalendarBadgeRenderHelpers()
     });
   }
@@ -3977,6 +4171,7 @@ class SkylightCalendarCard extends HTMLElement {
         helpers: {
           getCompactMonthGridStyle: (weekRows, maxHeight) => this.getCompactMonthGridStyle(weekRows, maxHeight),
           renderCalendarBadges: () => this.renderCalendarBadges(),
+        hasImportPendingControl: () => !this._config.hide_controls && !!this.renderImportPending(),
           getDateKey: (date) => this.getDateKey(date),
           getMonthSpanLayoutForWeek: (weekDays) => this.buildMonthSpanLayoutForWeek(weekDays),
           renderDay: (day, date, isOtherMonth, monthSpanLanes) => this.renderDay(day, date, isOtherMonth, monthSpanLanes),
@@ -4014,6 +4209,7 @@ class SkylightCalendarCard extends HTMLElement {
       helpers: {
         getCompactContainerStyle: (maxHeight) => this.getCompactContainerStyle(maxHeight),
         renderCalendarBadges: () => this.renderCalendarBadges(),
+        hasImportPendingControl: () => !this._config.hide_controls && !!this.renderImportPending(),
         getEventsForDay: (date, options) => this.getEventsForDay(date, options),
         isEventHiddenByStyle: (event) => this.isEventHiddenByStyle(event),
         sortEventsForDate: (events, date) => this.sortEventsForDate(events, date),
@@ -4088,6 +4284,7 @@ class SkylightCalendarCard extends HTMLElement {
         isEventHiddenByStyle: (event) => this.isEventHiddenByStyle(event),
         renderAllDayEventsForDay: (allDayLanes, height) => this.renderAllDayEventsForDay(allDayLanes, height),
         renderCalendarBadges: () => this.renderCalendarBadges(),
+        hasImportPendingControl: () => !this._config.hide_controls && !!this.renderImportPending(),
         renderCurrentTimeLine: (rangeStartHour, height) => this.renderCurrentTimeLine(rangeStartHour, height),
         renderDayBadges: (date, events) => this.renderDayBadges(date, events),
         renderDayForecast: (date, viewMode) => this.renderDayForecast(date, viewMode),
@@ -4131,6 +4328,7 @@ class SkylightCalendarCard extends HTMLElement {
         getEventsForDay: this.getEventsForDay.bind(this),
         isEventHiddenByStyle: this.isEventHiddenByStyle.bind(this),
         renderCalendarBadges: this.renderCalendarBadges.bind(this),
+        hasImportPendingControl: () => !this._config.hide_controls && !!this.renderImportPending(),
         renderCombinedCornerBubbles: this.renderCombinedCornerBubbles.bind(this),
         renderDayForecast: this.renderDayForecast.bind(this),
         renderEventIcon: this.renderEventIcon.bind(this),
@@ -4237,6 +4435,7 @@ class SkylightCalendarCard extends HTMLElement {
     return renderCalendarBadgesMarkup({
       badgeItems: this.getVirtualBadgeItems(),
       hideCalendarNames: !!this._config.hide_calendar_names,
+      hidePersonState: !!this._config.hide_calendar_badge_person_state,
       helpers: this.getCalendarBadgeRenderHelpers()
     });
   }
@@ -4269,7 +4468,7 @@ class SkylightCalendarCard extends HTMLElement {
           return `
             <div class="all-day-event ${extendsBeforeVisibleRange ? 'continues-prev' : ''} ${extendsAfterVisibleRange ? 'continues-next' : ''} ${showTitle && visibleDaySpan > 1 ? 'leading-span-title' : ''}"
                  style="${eventStyle} --event-bubble-font-size: ${this.getEventBubbleFontSize(event)}; --event-time-font-size: ${this.getEventTimeFontSize(event)}; --event-bubble-text-color: ${this.getEventBubbleFontColor(event)};${spanStyle}"${spanDataAttribute}
-                 data-event='${JSON.stringify(event).replace(/'/g, "&#39;")}'>
+                 data-event='${JSON.stringify(event).replace(/&/g, "&amp;").replace(/'/g, "&#39;")}'>
               <div class="all-day-event-title ${showTitle && visibleDaySpan > 1 ? 'spans-multiple-days' : ''}">${showTitle ? this.renderEventTitleWithPrefix(event, displayTitle || this.getEventDisplayTitle(event)) : ''}</div>
               ${this.renderEventStyleCornerIcon(event)}
             </div>
@@ -4391,7 +4590,7 @@ class SkylightCalendarCard extends HTMLElement {
       return `
         <div class="week-standard-event"
              style="top: ${top}px; height: ${height}px; width: ${width}; left: ${left}; ${eventStyle} --event-bubble-font-size: ${this.getEventBubbleFontSize(event)}; --event-time-font-size: ${this.getEventTimeFontSize(event)}; --event-location-font-size: ${this.getEventLocationFontSize(event)}; --event-bubble-text-color: ${this.getEventBubbleFontColor(event)};"
-             data-event='${JSON.stringify(event).replace(/'/g, "&#39;")}'>
+             data-event='${JSON.stringify(event).replace(/&/g, "&amp;").replace(/'/g, "&#39;")}'>
           <div class="week-standard-event-title">${this.renderEventTitleWithPrefix(event, displayTitle || this.getEventDisplayTitle(event))}</div>
           ${this.shouldShowEventTime(event) ? `<div class="week-standard-event-time">${this.formatEventTimeRange(eventStart, eventEnd, { schedule: true })}</div>` : ''}
           ${this.shouldShowEventLocation(event) ? `<div class="week-standard-event-location">📍 ${this.escapeHtml(this.getDisplayLocation(event.location, event))}</div>` : ''}
@@ -5045,7 +5244,7 @@ class SkylightCalendarCard extends HTMLElement {
     const spanDataAttribute = visibleDaySpan > 1 ? ` data-month-span-days="${visibleDaySpan}"` : '';
 
     return `
-      <div class="event month-span-event ${extendsBeforeVisibleRange ? 'continues-prev' : ''} ${extendsAfterVisibleRange ? 'continues-next' : ''}" style="${eventStyle}; --event-bubble-font-size: ${this.getEventBubbleFontSize(event)}; --event-time-font-size: ${this.getEventTimeFontSize(event)}; --event-bubble-text-color: ${this.getEventBubbleFontColor(event)};${spanStyle}"${spanDataAttribute} data-event='${JSON.stringify(event).replace(/'/g, "&#39;")}'>
+      <div class="event month-span-event ${extendsBeforeVisibleRange ? 'continues-prev' : ''} ${extendsAfterVisibleRange ? 'continues-next' : ''}" style="${eventStyle}; --event-bubble-font-size: ${this.getEventBubbleFontSize(event)}; --event-time-font-size: ${this.getEventTimeFontSize(event)}; --event-bubble-text-color: ${this.getEventBubbleFontColor(event)};${spanStyle}"${spanDataAttribute} data-event='${JSON.stringify(event).replace(/&/g, "&amp;").replace(/'/g, "&#39;")}'>
         ${this.renderEventTitleWithPrefix(event, displayTitle || this.getEventDisplayTitle(event))}
         ${this.renderEventStyleCornerIcon(event)}
         ${this.renderCombinedCornerBubbles(event)}
@@ -5071,7 +5270,7 @@ class SkylightCalendarCard extends HTMLElement {
     const eventStyle = this.getEventStyle(event);
 
     return `
-      <div class="week-compact-event" style="${eventStyle} --event-bubble-font-size: ${this.getEventBubbleFontSize(event)}; --event-time-font-size: ${this.getEventTimeFontSize(event)}; --event-location-font-size: ${this.getEventLocationFontSize(event)}; --event-bubble-text-color: ${this.getEventBubbleFontColor(event)};" data-event='${JSON.stringify(event).replace(/'/g, "&#39;")}'>
+      <div class="week-compact-event" style="${eventStyle} --event-bubble-font-size: ${this.getEventBubbleFontSize(event)}; --event-time-font-size: ${this.getEventTimeFontSize(event)}; --event-location-font-size: ${this.getEventLocationFontSize(event)}; --event-bubble-text-color: ${this.getEventBubbleFontColor(event)};" data-event='${JSON.stringify(event).replace(/&/g, "&amp;").replace(/'/g, "&#39;")}'>
         ${this.shouldShowEventTime(event) ? `<div class="week-compact-event-time">${timeLabel}</div>` : ''}
         <div class="week-compact-event-title">${this.renderEventTitleWithPrefix(event, this.getEventDisplayTitle(event))}</div>
         ${this.shouldShowEventLocation(event) ? `<div class="week-compact-event-location">📍 ${this.escapeHtml(this.getDisplayLocation(event.location, event))}</div>` : ''}
@@ -5088,7 +5287,7 @@ class SkylightCalendarCard extends HTMLElement {
     const eventStyle = this.getEventStyle(event);
 
     return `
-      <div class="event" style="${eventStyle}; --event-bubble-font-size: ${this.getEventBubbleFontSize(event)}; --event-time-font-size: ${this.getEventTimeFontSize(event)}; --event-bubble-text-color: ${this.getEventBubbleFontColor(event)};" data-event='${JSON.stringify(event).replace(/'/g, "&#39;")}'>
+      <div class="event" style="${eventStyle}; --event-bubble-font-size: ${this.getEventBubbleFontSize(event)}; --event-time-font-size: ${this.getEventTimeFontSize(event)}; --event-bubble-text-color: ${this.getEventBubbleFontColor(event)};" data-event='${JSON.stringify(event).replace(/&/g, "&amp;").replace(/'/g, "&#39;")}'>
         ${!isAllDaySegment && this.shouldShowEventTime(event) ? `<span class="event-time">${this.formatEventTime(segmentStart)}</span>` : ''}
         ${this.renderEventTitleWithPrefix(event, this.getEventDisplayTitle(event))}
         ${this.renderEventStyleCornerIcon(event)}
@@ -5696,10 +5895,12 @@ class SkylightCalendarCard extends HTMLElement {
     // View mode selector
     const viewModeSelect = this.getRootElementById('view-mode-select');
     viewModeSelect?.addEventListener('change', () => {
+      const previousViewMode = this._viewMode;
       this._viewMode = viewModeSelect.value;
       if (this._viewMode === 'agenda') {
         this.resetAgendaWindowToToday();
       } else {
+        if (previousViewMode === 'agenda') this._calendarFollowsToday = this._agendaFollowsToday;
         this.setWeekStart();
       }
       this.ensureEventsForCurrentRange({ renderIfCovered: true });
@@ -5730,6 +5931,7 @@ class SkylightCalendarCard extends HTMLElement {
     });
 
     // Add event button
+    this.getRootElementById('daylight-import-pending')?.addEventListener('click', () => this.navigateToDaylightImport('review'));
     addEventButton?.addEventListener('click', () => {
       this.showCreateEventModal();
     });
@@ -5750,6 +5952,7 @@ class SkylightCalendarCard extends HTMLElement {
         this.resetAgendaWindowToToday();
       } else {
         this._currentDate = new Date();
+        this._calendarFollowsToday = true;
       }
       if (this._viewMode !== 'agenda' && this.getRollingDaysForView() === null) {
         this.setWeekStart();
@@ -5776,6 +5979,8 @@ class SkylightCalendarCard extends HTMLElement {
         this._agendaPendingScrollTop = agendaContainer.scrollTop;
         this._agendaEndDate.setDate(this._agendaEndDate.getDate() + this._agendaDaysPerScrollLoad);
       } else if (nearTop && canLoadPastAgendaDays) {
+        // Loading history is deliberate navigation; don't discard it at midnight.
+        this._agendaFollowsToday = false;
         this._agendaPendingScrollTop = null;
         this._agendaStartDate.setDate(this._agendaStartDate.getDate() - this._agendaDaysPerScrollLoad);
       }
@@ -5946,10 +6151,13 @@ class SkylightCalendarCard extends HTMLElement {
   }
 
   flushPendingHeaderTimeRender() {
+    const refreshForRollover = this._pendingCalendarDayRolloverRefresh;
+    this._pendingCalendarDayRolloverRefresh = false;
     if (this._pendingHeaderSensorRender) {
       this._pendingHeaderSensorRender = false;
-      this.renderPreservingAgendaScroll();
+      this.renderPreservingImportScroll();
     }
+    if (refreshForRollover && this._hass) this.ensureEventsForCurrentRange();
     if (this._pendingEventRefreshAfterCurrentFetch && !this._fetching) {
       const renderIfCovered = this._pendingEventRenderAfterCurrentFetch;
       this._pendingEventRefreshAfterCurrentFetch = false;
@@ -5963,6 +6171,7 @@ class SkylightCalendarCard extends HTMLElement {
       return;
     }
 
+    if (this._viewMode !== 'agenda') this._calendarFollowsToday = false;
     if (this._viewMode === 'agenda') {
       this.ensureAgendaWindowInitialized();
       this._agendaFollowsToday = false;
@@ -6013,6 +6222,7 @@ class SkylightCalendarCard extends HTMLElement {
   }
 
   navigateToNextPeriod() {
+    if (this._viewMode !== 'agenda') this._calendarFollowsToday = false;
     if (this._viewMode === 'agenda') {
       this.ensureAgendaWindowInitialized();
       this._agendaFollowsToday = false;
@@ -6508,6 +6718,11 @@ class SkylightCalendarCard extends HTMLElement {
       }
     });
 
+    if (this.daylightImportAvailable() && this._config.daylight_import_add_event_option !== false) {
+      content.insertAdjacentHTML('afterbegin', '<div class="daylight-import-choice"><span>Create manually</span><button type="button" class="btn btn-primary" id="daylight-import-document">Import document</button></div>');
+      this.getRootElementById('daylight-import-document')?.addEventListener('click', () => this.navigateToDaylightImport('new/file'));
+    }
+
     modal.classList.add('show');
 
     // Event listeners
@@ -6857,6 +7072,13 @@ class SkylightCalendarCard extends HTMLElement {
       } catch (error) {
         console.error('Failed to update event:', error);
 
+        // The calendar may hold the edit already; reload it so the user sees what was saved.
+        if (error.updateNotConfirmed) {
+          this._lastFetch = null;
+          this.updateEvents({ preserveScroll: this._viewMode === 'agenda' })
+            .catch((refreshError) => console.error('Failed to refresh after unconfirmed update:', refreshError));
+        }
+
         // Safety net: if edit was blocked by capability detection, still try create+delete.
         // Some integrations misreport update/delete support even though create+delete works.
         if (error.message === this.t('calendarNoModifyError')) {
@@ -6903,27 +7125,38 @@ class SkylightCalendarCard extends HTMLElement {
 
     const { isRecurringUpdate, recurrenceId, recurrenceRange } = getRecurringUpdateControls(originalEvent, eventData, editScope);
 
-    if (isRecurringUpdate && !movingCalendar && this._hass.connection?.sendMessagePromise) {
+    // Prefer the Calendar WebSocket API (the one the HA calendar panel uses) for every in-place
+    // edit on a calendar that supports UPDATE_EVENT. It keeps the event UID and does not depend
+    // on whichever integration happens to own the calendar.update_event service name.
+    const useWebSocketUpdate = (isRecurringUpdate || capabilities.canUpdate) && !movingCalendar;
+    if (useWebSocketUpdate && this._hass.connection?.sendMessagePromise) {
       const wsPayload = buildUpdateEventWebSocketPayload(originalEvent, eventData, recurrenceId, recurrenceRange);
 
       try {
         await this._hass.connection.sendMessagePromise(wsPayload);
         return;
       } catch (error) {
-        console.error('Recurring update via WebSocket failed, falling back:', error?.message || error);
+        if (!isDefinitiveUpdateRejection(error)) {
+          throw this.createUpdateNotConfirmedError('WebSocket', error);
+        }
+        console.error('Update via WebSocket rejected, falling back:', error?.message || error);
       }
     }
 
-    // If calendar supports UPDATE, we're not moving calendars, and service exists, use update service
-    const hasUpdateService = !!this._hass.services?.calendar?.update_event;
+    // If calendar supports UPDATE, we're not moving calendars, and a compatible service exists, use it.
+    // Spook (5.11+) registers its own calendar.update_event with a lookup-style schema
+    // (new_summary/new_start/new_end/shift), so the service must declare the card's full schema.
+    const serviceData = buildUpdateEventServiceData(originalEvent, eventData, recurrenceId, recurrenceRange);
+    const hasUpdateService = isCompatibleUpdateEventService(this._hass.services?.calendar?.update_event, serviceData);
     if (capabilities.canUpdate && !movingCalendar && hasUpdateService) {
       try {
-        const serviceData = buildUpdateEventServiceData(originalEvent, eventData, recurrenceId, recurrenceRange);
-
         await this._hass.callService('calendar', 'update_event', serviceData);
         return;
       } catch (error) {
-        console.error('Update service failed, trying create+delete fallback:', error.message);
+        if (!isDefinitiveUpdateRejection(error)) {
+          throw this.createUpdateNotConfirmedError('Update service', error);
+        }
+        console.error('Update service rejected, trying create+delete fallback:', error?.message || error);
         // Fall through to create+delete pattern
       }
     } else if (capabilities.canUpdate && !movingCalendar && !hasUpdateService) {
@@ -6945,6 +7178,15 @@ class SkylightCalendarCard extends HTMLElement {
       console.error('Create+Delete fallback failed:', error);
       throw new Error(error.message || this.t('updateEventServiceError'));
     }
+  }
+
+  // The update may already be applied when its result is lost, so never replace the event then.
+  createUpdateNotConfirmedError(source, cause) {
+    console.error(`${source} update not confirmed, skipping create+delete fallback:`, cause?.message || cause);
+    const error = new Error(this.t('updateEventNotConfirmed'));
+    error.updateNotConfirmed = true;
+    error.cause = cause;
+    return error;
   }
 
   async deleteEvent(calendarId, uid, recurrenceId = null, recurrenceRange = null) {
@@ -7791,7 +8033,7 @@ class SkylightCalendarCard extends HTMLElement {
               const timeLabel = isAllDaySegment ? this.t('allDay') : this.formatEventTime(segmentStart);
               const eventStyle = this.getEventStyle(event);
               return `
-                <div class="week-compact-event" style="${eventStyle} --event-bubble-font-size: ${this.getEventBubbleFontSize(event)}; --event-time-font-size: ${this.getEventTimeFontSize(event)}; --event-location-font-size: ${this.getEventLocationFontSize(event)}; --event-bubble-text-color: ${this.getEventBubbleFontColor(event)};" data-event='${JSON.stringify(event).replace(/'/g, "&#39;")}'>
+                <div class="week-compact-event" style="${eventStyle} --event-bubble-font-size: ${this.getEventBubbleFontSize(event)}; --event-time-font-size: ${this.getEventTimeFontSize(event)}; --event-location-font-size: ${this.getEventLocationFontSize(event)}; --event-bubble-text-color: ${this.getEventBubbleFontColor(event)};" data-event='${JSON.stringify(event).replace(/&/g, "&amp;").replace(/'/g, "&#39;")}'>
                   ${this.shouldShowEventTime(event) ? `${this.shouldShowEventTime(event) ? `<div class="week-compact-event-time">${timeLabel}</div>` : ''}` : ''}
                   <div class="week-compact-event-title">${this.renderEventTitleWithPrefix(event, this.getEventDisplayTitle(event))}</div>
                   ${this.shouldShowEventLocation(event) ? `<div class="week-compact-event-location">📍 ${this.escapeHtml(this.getDisplayLocation(event.location, event))}</div>` : ''}
@@ -7843,7 +8085,7 @@ class SkylightCalendarCard extends HTMLElement {
           const eventStyle = this.getEventStyle(event, { withBorderAccent: true });
 
           return `
-            <div class="day-event day-modal-event" style="${eventStyle} --event-bubble-font-size: ${this.getEventBubbleFontSize(event)}; --event-time-font-size: ${this.getEventTimeFontSize(event)}; --event-location-font-size: ${this.getEventLocationFontSize(event)}; --event-bubble-text-color: ${this.getEventBubbleFontColor(event)};" data-event='${JSON.stringify(event).replace(/'/g, "&#39;")}'>
+            <div class="day-event day-modal-event" style="${eventStyle} --event-bubble-font-size: ${this.getEventBubbleFontSize(event)}; --event-time-font-size: ${this.getEventTimeFontSize(event)}; --event-location-font-size: ${this.getEventLocationFontSize(event)}; --event-bubble-text-color: ${this.getEventBubbleFontColor(event)};" data-event='${JSON.stringify(event).replace(/&/g, "&amp;").replace(/'/g, "&#39;")}'>
               <div class="day-modal-event-title">${this.renderEventTitleWithPrefix(event, this.getEventDisplayTitle(event))}</div>
               ${this.shouldShowEventTime(event) ? `<div class="day-modal-event-meta">${isAllDaySegment ? this.t('allDay') : this.formatEventTimeRange(segmentStart, segmentEnd)}</div>` : ''}
               ${this.shouldShowEventLocation(event) ? `<div class="day-modal-event-location">📍 ${this.escapeHtml(this.getDisplayLocation(event.location, event))}</div>` : ''}
@@ -7902,37 +8144,7 @@ class SkylightCalendarCard extends HTMLElement {
   }
 
   parseTimeValue(value) {
-    if (value === undefined || value === null) return null;
-    const raw = String(value).trim();
-    if (!raw || raw === 'unknown' || raw === 'unavailable') return null;
-
-    const dateCandidate = new Date(raw);
-    if (!Number.isNaN(dateCandidate.getTime())) {
-      return dateCandidate;
-    }
-
-    const timeMatch = raw.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*([AaPp][Mm]))?$/);
-    if (!timeMatch) return null;
-
-    let hours = Number(timeMatch[1]);
-    const minutes = Number(timeMatch[2]);
-    const seconds = Number(timeMatch[3] || 0);
-    const meridiem = timeMatch[4] ? timeMatch[4].toLowerCase() : null;
-
-    if (!Number.isFinite(hours) || !Number.isFinite(minutes) || !Number.isFinite(seconds)) return null;
-    if (minutes > 59 || seconds > 59) return null;
-
-    if (meridiem) {
-      if (hours < 1 || hours > 12) return null;
-      if (meridiem === 'pm' && hours !== 12) hours += 12;
-      if (meridiem === 'am' && hours === 12) hours = 0;
-    } else if (hours > 23) {
-      return null;
-    }
-
-    const parsed = new Date();
-    parsed.setHours(hours, minutes, seconds, 0);
-    return parsed;
+    return parseTimeValue(value);
   }
 
   teardownWeatherForecastSubscription() {
@@ -7973,7 +8185,10 @@ class SkylightCalendarCard extends HTMLElement {
   getHeaderWeatherData() {
     const sensorEntityId = this._config?.header_weather_sensor;
     if (!sensorEntityId) return null;
-    return getHeaderWeatherDisplayData(this._hass, sensorEntityId);
+    const weatherData = getHeaderWeatherDisplayData(this._hass, sensorEntityId);
+    if (!weatherData || this._config?.weather_icon_style !== 'colored') return weatherData;
+    const nightTime = this._hass?.states?.['sun.sun']?.state === 'below_horizon';
+    return { ...weatherData, iconHtml: renderColoredWeatherSvg(weatherData.condition, { nightTime }) };
   }
 
   resolveHeaderItems() {
@@ -7998,7 +8213,9 @@ class SkylightCalendarCard extends HTMLElement {
     const weatherEntity = this._hass?.states?.[sensorEntityId];
     const wsForecast = this._weatherForecastController.getForecastForEntity(sensorEntityId);
     const forecasts = getWeatherEntityForecast(weatherEntity, wsForecast);
-    return normalizeForecastForDate(forecasts, date, (forecastDate) => this.getDateKey(forecastDate));
+    const forecast = normalizeForecastForDate(forecasts, date, (forecastDate) => this.getDateKey(forecastDate));
+    if (!forecast || this._config?.weather_icon_style !== 'colored') return forecast;
+    return { ...forecast, iconHtml: renderColoredWeatherSvg(forecast.condition) };
   }
 
   renderDayForecast(date, viewMode = 'week-compact') {
@@ -8085,6 +8302,7 @@ class SkylightCalendarCard extends HTMLElement {
     return renderCalendarBadgeLabelMarkup({
       badgeItem,
       badgeTextColor,
+      hidePersonState: !!this._config?.hide_calendar_badge_person_state,
       helpers: this.getCalendarBadgeRenderHelpers()
     });
   }

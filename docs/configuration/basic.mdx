@@ -56,7 +56,7 @@ The Daylight Calendar Card requires only a list of calendar entities to get star
 </ParamField>
 
 <ParamField path="language" type="string">
-  The language used for all UI strings — day names, month names, button labels, and more. Supported values: `en`, `fr`, `de`, `nl`, `es`, `et`, `ca`, `da`, `sv`. When omitted, the card automatically detects the language set in your Home Assistant profile.
+  The language used for all UI strings — day names, month names, button labels, and more. Supported values: `en`, `fr`, `de`, `nl`, `es`, `et`, `ca`, `da`, `sv`, `it`. When omitted, the card automatically detects the language set in your Home Assistant profile.
 </ParamField>
 
 <ParamField path="locale" type="string">
@@ -83,6 +83,10 @@ The Daylight Calendar Card requires only a list of calendar entities to get star
   ```
 
   The key must be a calendar entity ID that is already listed under `entities`. The value must be a valid `person.*` entity ID tracked by Home Assistant's [Person integration](https://www.home-assistant.io/integrations/person/).
+</ParamField>
+
+<ParamField path="hide_calendar_badge_person_state" default="false" type="boolean">
+  Hide the person state line (for example "Home", "Away" or a zone name) that is shown under the calendar name in header badges linked through `calendar_person_entities`. The badge keeps the person's picture and the calendar name.
 </ParamField>
 
 ## Example

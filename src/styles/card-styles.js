@@ -1,5 +1,69 @@
 export function getCardStyles() {
   return `
+      /* Import review is a header control, not a body-level text link. */
+      .header .daylight-import-pending {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-height: 36px;
+        box-sizing: border-box;
+        flex: 0 0 auto;
+        font: inherit;
+        font-size: 13px;
+        font-weight: 500;
+        line-height: 1;
+        border-radius: 8px;
+        border: 1px solid var(--header-control-border, rgba(255,255,255,.35));
+        background: var(--header-control-bg, rgba(255,255,255,.2));
+        color: inherit;
+        padding: 8px 12px;
+      }
+      .header .daylight-import-pending.accent,
+      .header .daylight-import-pending.pulse {
+        background: var(--header-control-bg-hover, rgba(255,255,255,.3));
+        color: inherit;
+      }
+      .header .daylight-import-pending:hover { background: var(--header-control-bg-hover, rgba(255,255,255,.3)); }
+      .header:not(.header-compact) .header-controls .daylight-import-pending {
+        min-height: 0;
+        height: auto;
+        padding: 8px 16px;
+        border: none;
+        background: var(--header-control-bg, rgba(255, 255, 255, 0.2));
+        color: inherit;
+        font-size: 13px;
+        font-weight: 500;
+        line-height: normal;
+        border-radius: 8px;
+      }
+      .header:not(.header-compact) .header-controls .daylight-import-pending:hover {
+        background: var(--header-control-bg-hover, rgba(255, 255, 255, 0.3));
+      }
+      .header:has(.daylight-import-pending) .header-left, .header:has(.daylight-import-pending) .compact-header-left { flex-wrap: wrap; }
+      .header:has(.daylight-import-pending) .header-left .calendar-badges-inline, .header:has(.daylight-import-pending) .compact-header-left .calendar-badges-inline { min-width: 0; }
+      .header-compact .compact-header-controls .daylight-import-pending { width: 30px; height: 30px; min-height: 30px; padding: 0; border-radius: 8px; border: 1px solid var(--header-control-border, rgba(255, 255, 255, 0.4)); background: var(--header-control-bg, rgba(255, 255, 255, 0.2)); color: inherit; display: inline-flex; align-items: center; justify-content: center; font-size: 13px; line-height: 1; flex: 0 0 30px; }
+      /* Layout-specific button styles must not suppress the configured pending highlight. */
+      .header:not(.header-compact) .header-controls .daylight-import-pending.accent,
+      .header:not(.header-compact) .header-controls .daylight-import-pending.pulse,
+      .header-compact .compact-header-controls .daylight-import-pending.accent,
+      .header-compact .compact-header-controls .daylight-import-pending.pulse {
+        background: var(--primary-color);
+        color: var(--text-primary-color, white);
+      }
+      .daylight-import-choice { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-bottom: 12px; }
+      .daylight-import-pending { cursor: pointer; border-radius: 8px; border: 1px solid var(--primary-color); background: transparent; color: var(--primary-text-color); padding: 6px 10px; }
+      .daylight-import-pending.accent, .daylight-import-pending.pulse { background: var(--primary-color); color: var(--text-primary-color, white); }
+      .daylight-import-pending.pulse { animation: daylight-import-pulse 2s ease-in-out infinite; }
+      @keyframes daylight-import-pulse {
+        0%, 100% { box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 25%, transparent); }
+        50% { box-shadow: inset 0 0 0 3px color-mix(in srgb, currentColor 65%, transparent); }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .daylight-import-pending.pulse {
+          animation: none;
+          box-shadow: inset 0 0 0 2px color-mix(in srgb, currentColor 55%, transparent);
+        }
+      }
       daylight-calendar-card,
       skylight-calendar-card {
         display: block;
@@ -353,6 +417,44 @@ export function getCardStyles() {
       .header-item ha-icon {
         --mdc-icon-size: 28px;
       }
+
+      .weather-svg-icon {
+        display: inline-block;
+        flex: 0 0 auto;
+        width: 24px;
+        height: 24px;
+        vertical-align: middle;
+      }
+
+      .header-weather .weather-svg-icon {
+        width: 28px;
+        height: 28px;
+      }
+
+      .month-day-forecast .forecast-condition .weather-svg-icon {
+        width: 18px;
+        height: 18px;
+      }
+
+      .agenda-day-forecast .forecast-condition .weather-svg-icon {
+        width: 22px;
+        height: 22px;
+      }
+
+      .weather-svg-icon .sun { fill: var(--weather-icon-sun-color, #fdd93c); }
+      .weather-svg-icon .moon { fill: var(--weather-icon-moon-color, #fcf497); }
+      .weather-svg-icon .rain { fill: var(--weather-icon-rain-color, #30b3ff); }
+      .weather-svg-icon .cloud-back { fill: var(--weather-icon-cloud-back-color, #d4d4d4); }
+      .weather-svg-icon .cloud-front { fill: var(--weather-icon-cloud-front-color, #f9f9f9); }
+      .weather-svg-icon .snow {
+        fill: var(--weather-icon-snow-color, #f9f9f9);
+        stroke: var(--weather-icon-snow-stroke-color, #d4d4d4);
+        stroke-width: 1;
+        paint-order: stroke;
+      }
+
+      .calendar-container:not(.dark-mode) .weather-svg-icon .cloud-back { fill: var(--weather-icon-cloud-back-color, #9aa4ae); }
+      .calendar-container:not(.dark-mode) .weather-svg-icon .cloud-front { fill: var(--weather-icon-cloud-front-color, #cfd6dd); }
 
       .header-item-value {
         display: inline-block;
@@ -2901,7 +3003,8 @@ export function getCardStyles() {
       .calendar-container.custom-background .week-compact-container:not(.single-day-modal) > *::before {
         content: '';
         position: absolute;
-        inset: 0 -1px -1px 0;
+        /* Keep separators inside the cell so they cannot enlarge the scroll area. */
+        inset: 0;
         border-right: 1px solid var(--calendar-grid-color, rgba(255, 255, 255, 0.35));
         border-bottom: 1px solid var(--calendar-grid-color, rgba(255, 255, 255, 0.35));
         pointer-events: none;
