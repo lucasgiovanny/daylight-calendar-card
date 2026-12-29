@@ -1164,7 +1164,7 @@ function getEntityRenderSignature(hass, entityIds = []) {
   }));
 }
 
-const DAYLIGHT_CALENDAR_CARD_VERSION = 'v5.0.1';
+const DAYLIGHT_CALENDAR_CARD_VERSION = 'v5.0.2';
 
 function getDaylightCalendarCardVersion() {
   return DAYLIGHT_CALENDAR_CARD_VERSION.includes('__')

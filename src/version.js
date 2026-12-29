@@ -1,4 +1,4 @@
-export const DAYLIGHT_CALENDAR_CARD_VERSION = 'v5.0.1';
+export const DAYLIGHT_CALENDAR_CARD_VERSION = 'v5.0.2';
 
 export function getDaylightCalendarCardVersion() {
   return DAYLIGHT_CALENDAR_CARD_VERSION.includes('__')
